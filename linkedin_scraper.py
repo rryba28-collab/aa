@@ -22,6 +22,8 @@ QUERY_STOPWORDS = {
     "socialnich",
     "ved",
 }
+FOREIGN_SIGNALY = ("polska", "poland", "slovakia", "germany", "gmbh", "austria", "netherlands")
+CZECH_SIGNALY_FRAZE = ("czech", "cesko", "ceska republika")
 
 
 def ocisti_vstup(text: str) -> str:
@@ -97,6 +99,20 @@ def _score_vysledku(cisty_vstup: str, titulek: str, url: str) -> int:
     # Bonusy za český kontext
     if any(x in kandidati for x in ["s.r.o", "czech", "cz", "praha", "brno"]):
         score += 3
+
+    # Jemná preference lokální CZ entity v hraničních případech
+    normaliz_titulek = _bez_dia(titulek.lower())
+    titulek_tokeny = set(_tokeny(titulek))
+
+    if any(x in normaliz_titulek for x in FOREIGN_SIGNALY):
+        score -= 2
+
+    if any(x in normaliz_titulek for x in CZECH_SIGNALY_FRAZE):
+        score += 2
+
+    # Krátké signály jen jako samostatné tokeny, aby se nematchovaly uvnitř jiných slov
+    if "cz" in titulek_tokeny or "cr" in titulek_tokeny:
+        score += 2
 
     # Preferovat firemní podstránku bez /jobs apod.
     if "/company/" in url and not any(x in url for x in ["/jobs", "/posts", "/people"]):
