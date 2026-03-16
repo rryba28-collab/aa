@@ -1,73 +1,181 @@
-import time
-import openpyxl
+import argparse
 import re
-from ddgs import DDGS 
+import time
+import unicodedata
+from typing import Iterable, Optional
+from urllib.parse import urlparse
 
-def ocisti_vstup(text):
-    """Odstraní právní formy z názvu firmy."""
-    if not text: return ""
-    text = re.sub(r'\b(s\.r\.o\.|a\.s\.|s\.p\.|z\.ú\.|z\.s\.|o\.p\.s\.|organizacni slozka|czech republic|spol\. s r\.o\.)\b', '', text, flags=re.IGNORECASE)
-    return text.strip()
+import openpyxl
+from ddgs import DDGS
 
-def najdi_linkedin_profil(nazev_firmy):
-    """
-    Vyhledá firmu na LinkedInu s prioritou pro české výsledky a ochranou proti chybám.
-    """
+
+DEFAULT_INPUT_PATH = r"C:\Linkedin comapany profiles names\firmy.xlsx"
+QUERY_STOPWORDS = {
+    "cz",
+    "cr",
+    "czech",
+    "republic",
+    "prague",
+    "organizacni",
+    "slozka",
+    "fakulta",
+    "socialnich",
+    "ved",
+}
+
+
+def ocisti_vstup(text: str) -> str:
+    """Odstraní právní formy z názvu firmy a normalizuje mezery."""
+    if not text:
+        return ""
+    text = re.sub(
+        r"\b(s\.r\.o\.|a\.s\.|s\.p\.|z\.ú\.|z\.s\.|o\.p\.s\.|organizacni slozka|czech republic|spol\. s r\.o\.)\b",
+        "",
+        text,
+        flags=re.IGNORECASE,
+    )
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _bez_dia(text: str) -> str:
+    normalized = unicodedata.normalize("NFKD", text)
+    return "".join(ch for ch in normalized if not unicodedata.combining(ch))
+
+
+def _tokeny(text: str) -> list[str]:
+    text = _bez_dia(text.lower())
+    return [t for t in re.findall(r"[\w]+", text) if len(t) > 1]
+
+
+def _linkedin_slug(url: str) -> str:
+    try:
+        path = urlparse(url).path
+    except Exception:
+        return ""
+    parts = [p for p in path.split("/") if p]
+    if len(parts) >= 2 and parts[0] == "company":
+        return parts[1].replace("-", " ")
+    return ""
+
+
+def _vytvor_dotazy(cisty_vstup: str) -> list[str]:
+    tokeny = _tokeny(cisty_vstup)
+    bez_stopslov = [t for t in tokeny if t not in QUERY_STOPWORDS]
+    dotazy = [f"{cisty_vstup} linkedin company"]
+
+    if bez_stopslov:
+        dotazy.append(f"{' '.join(bez_stopslov)} linkedin company")
+
+    if len(bez_stopslov) >= 2:
+        dotazy.append(f"{' '.join(bez_stopslov[:3])} linkedin")
+
+    # Deduplikace se zachováním pořadí
+    unik = []
+    for q in dotazy:
+        if q not in unik:
+            unik.append(q)
+    return unik
+
+
+def _score_vysledku(cisty_vstup: str, titulek: str, url: str) -> int:
+    vstup_tokeny = set(_tokeny(cisty_vstup))
+    if not vstup_tokeny:
+        return 0
+
+    slug = _linkedin_slug(url)
+    kandidati = " ".join([titulek, slug]).lower()
+    kandidat_tokeny = set(_tokeny(kandidati))
+
+    prunik = vstup_tokeny & kandidat_tokeny
+    score = len(prunik) * 5
+
+    # Bonus za přesnou frázi v titulku/slugu
+    lower_vstup = _bez_dia(cisty_vstup.lower())
+    if lower_vstup and lower_vstup in _bez_dia(kandidati):
+        score += 10
+
+    # Bonusy za český kontext
+    if any(x in kandidati for x in ["s.r.o", "czech", "cz", "praha", "brno"]):
+        score += 3
+
+    # Preferovat firemní podstránku bez /jobs apod.
+    if "/company/" in url and not any(x in url for x in ["/jobs", "/posts", "/people"]):
+        score += 2
+
+    return score
+
+
+def _iter_linkedin_kandidati(vysledky: Iterable[dict]) -> Iterable[tuple[str, str]]:
+    for v in vysledky:
+        url = str(v.get("href", "")).strip()
+        if "linkedin.com/company" not in url:
+            continue
+        titulek = str(v.get("title", ""))
+        cisty_titulek = re.sub(
+            r"\s*[\-|\·|\|]?\s*LinkedIn\s*[\-|\·|\|]?\s*",
+            "",
+            titulek,
+            flags=re.IGNORECASE,
+        ).strip()
+        yield cisty_titulek, url
+
+
+def najdi_linkedin_profil(nazev_firmy: str) -> Optional[str]:
+    """Vyhledá firmu na LinkedInu s prioritou pro české výsledky a ochranou proti chybám."""
     cisty_vstup = ocisti_vstup(nazev_firmy)
-    query = f'{cisty_vstup} linkedin company'
-    
-    # Zkusíme to až 3x, pokud dojde k chybě sítě
+    dotazy = _vytvor_dotazy(cisty_vstup)
+
     for pokus in range(3):
         try:
             with DDGS() as ddgs:
-                # Hledáme v českém regionu
-                vysledky = ddgs.text(query, region='cz-cz', max_results=8)
-                
-                if not vysledky:
-                    return None
-
-                klicove_slovo = cisty_vstup.split()[0].lower()
                 nalezene_moznosti = []
+                fallback_title = None
 
-                for v in vysledky:
-                    url = str(v.get('href', '')).lower()
-                    titulek = str(v.get('title', ''))
-                    
-                    if "linkedin.com/company" in url or "cz.linkedin.com/company" in url:
-                        cisty_titulek = re.sub(r'\s*[\-|\·|\|]?\s*LinkedIn\s*[\-|\·|\|]?\s*', '', titulek, flags=re.IGNORECASE).strip()
-                        
-                        # Bodování výsledku:
-                        score = 0
-                        # 1. Obsahuje aspoň kus názvu? (Základní podmínka)
-                        if klicove_slovo in cisty_titulek.lower() or klicove_slovo in url:
-                            score += 10
-                            # 2. Je to české? (Bonusové body)
-                            if any(x in cisty_titulek.lower() for x in ['s.r.o.', 'cz', 'czech', 'praha', 'brno', 'účet']):
-                                score += 5
-                            
+                for query in dotazy:
+                    vysledky = ddgs.text(query, region="cz-cz", max_results=15)
+                    if not vysledky:
+                        continue
+
+                    for cisty_titulek, url in _iter_linkedin_kandidati(vysledky):
+                        if not fallback_title:
+                            fallback_title = cisty_titulek
+
+                        score = _score_vysledku(cisty_vstup, cisty_titulek, url.lower())
+                        if score > 0:
                             nalezene_moznosti.append((score, cisty_titulek))
 
+                    if nalezene_moznosti:
+                        break
+
                 if nalezene_moznosti:
-                    # Seřadíme podle skóre a vezmeme ten nejlepší
                     nalezene_moznosti.sort(key=lambda x: x[0], reverse=True)
                     return nalezene_moznosti[0][1]
-                
-                break # Pokud jsme nic nenašli, ale nebyla chyba, nebudeme opakovat
+
+                # Když skórování nevyjde, vrať aspoň první firemní LinkedIn hit
+                if fallback_title:
+                    return fallback_title
+
+                break
 
         except Exception as e:
             if pokus < 2:
-                time.sleep(10) # Při chybě počkáme 10 vteřin a zkusíme to znova
+                time.sleep(10)
                 continue
             print(f"  [!] Trvalá chyba u {nazev_firmy}: {e}")
-            
+
     return None
 
-def zpracuj_excel(nazev_souboru, denni_limit=300):
+
+def zpracuj_excel(nazev_souboru: str, denni_limit: int = 300, save_every: int = 10) -> None:
     print(f"Otevírám soubor: {nazev_souboru}...")
     try:
         wb = openpyxl.load_workbook(nazev_souboru)
     except Exception as e:
         print(f"Chyba při otevírání: {e}")
+        return
+
+    if "Vstup" not in wb.sheetnames:
+        print("Chyba: List 'Vstup' nebyl nalezen.")
         return
 
     sheet_vstup = wb["Vstup"]
@@ -77,28 +185,49 @@ def zpracuj_excel(nazev_souboru, denni_limit=300):
     else:
         sheet_vystup = wb["Výstup"]
 
-    # Načteme už hotové, abychom je nedělali znovu
-    hotove = [str(row[0]) for row in sheet_vystup.iter_rows(min_row=2, values_only=True) if row[0]]
+    hotove = {str(row[0]) for row in sheet_vystup.iter_rows(min_row=2, values_only=True) if row[0]}
     zpracovano = 0
+    od_posledniho_ulozeni = 0
 
-    print("Spouštím vylepšené vyhledávání (Verze Nezmar)...")
+    print("Spouštím vylepšené vyhledávání...")
     print("-" * 30)
 
     for row in sheet_vstup.iter_rows(min_row=2, values_only=True):
         firma = row[0]
-        if not firma or str(firma) in hotove: continue
-            
+        if not firma or str(firma) in hotove:
+            continue
+
         print(f"Hledám: {firma}")
         vysledek = najdi_linkedin_profil(str(firma))
         text_vysledek = vysledek if vysledek else "Nenalezeno"
-        
+
         sheet_vystup.append([firma, text_vysledek])
-        wb.save(nazev_souboru)
         print(f"  -> OK: {text_vysledek}")
-        
+
         zpracovano += 1
-        if zpracovano >= denni_limit: break
-        time.sleep(6) # Trošku jsme zpomalili pro větší bezpečnost
+        od_posledniho_ulozeni += 1
+
+        if od_posledniho_ulozeni >= save_every:
+            wb.save(nazev_souboru)
+            od_posledniho_ulozeni = 0
+
+        if zpracovano >= denni_limit:
+            break
+
+        time.sleep(6)
+
+    wb.save(nazev_souboru)
+    print(f"Hotovo. Zpracováno: {zpracovano}")
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Vyhledá LinkedIn názvy firem ze vstupního Excelu.")
+    parser.add_argument("input", nargs="?", default=DEFAULT_INPUT_PATH, help="Cesta k XLSX souboru")
+    parser.add_argument("--denni-limit", type=int, default=300, help="Kolik firem max zpracovat za běh")
+    parser.add_argument("--save-every", type=int, default=10, help="Ukládat po N záznamech")
+    return parser.parse_args()
+
 
 if __name__ == "__main__":
-    zpracuj_excel(r"C:\Linkedin comapany profiles names\firmy.xlsx")
+    args = parse_args()
+    zpracuj_excel(args.input, denni_limit=args.denni_limit, save_every=args.save_every)
