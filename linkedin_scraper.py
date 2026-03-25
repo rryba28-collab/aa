@@ -22,6 +22,8 @@ QUERY_STOPWORDS = {
     "socialnich",
     "ved",
 }
+FOREIGN_SIGNALY = ("polska", "poland", "slovakia", "germany", "gmbh", "austria", "netherlands")
+CZECH_SIGNALY_FRAZE = ("czech", "cesko", "ceska republika")
 
 
 def ocisti_vstup(text: str) -> str:
@@ -98,6 +100,20 @@ def _score_vysledku(cisty_vstup: str, titulek: str, url: str) -> int:
     if any(x in kandidati for x in ["s.r.o", "czech", "cz", "praha", "brno"]):
         score += 3
 
+    # Jemná preference lokální CZ entity v hraničních případech
+    normaliz_titulek = _bez_dia(titulek.lower())
+    titulek_tokeny = set(_tokeny(titulek))
+
+    if any(x in normaliz_titulek for x in FOREIGN_SIGNALY):
+        score -= 2
+
+    if any(x in normaliz_titulek for x in CZECH_SIGNALY_FRAZE):
+        score += 2
+
+    # Krátké signály jen jako samostatné tokeny, aby se nematchovaly uvnitř jiných slov
+    if "cz" in titulek_tokeny or "cr" in titulek_tokeny:
+        score += 2
+
     # Preferovat firemní podstránku bez /jobs apod.
     if "/company/" in url and not any(x in url for x in ["/jobs", "/posts", "/people"]):
         score += 2
@@ -166,7 +182,12 @@ def najdi_linkedin_profil(nazev_firmy: str) -> Optional[str]:
     return None
 
 
-def zpracuj_excel(nazev_souboru: str, denni_limit: int = 300, save_every: int = 10) -> None:
+def zpracuj_excel(
+    nazev_souboru: str,
+    denni_limit: int = 300,
+    save_every: int = 25,
+    sleep_seconds: float = 6.0,
+) -> None:
     print(f"Otevírám soubor: {nazev_souboru}...")
     try:
         wb = openpyxl.load_workbook(nazev_souboru)
@@ -186,6 +207,7 @@ def zpracuj_excel(nazev_souboru: str, denni_limit: int = 300, save_every: int = 
         sheet_vystup = wb["Výstup"]
 
     hotove = {str(row[0]) for row in sheet_vystup.iter_rows(min_row=2, values_only=True) if row[0]}
+    cache_vysledku: dict[str, Optional[str]] = {}
     zpracovano = 0
     od_posledniho_ulozeni = 0
 
@@ -198,7 +220,14 @@ def zpracuj_excel(nazev_souboru: str, denni_limit: int = 300, save_every: int = 
             continue
 
         print(f"Hledám: {firma}")
-        vysledek = najdi_linkedin_profil(str(firma))
+        normalizovany_nazev = ocisti_vstup(str(firma))
+        if normalizovany_nazev in cache_vysledku:
+            from_cache = True
+            vysledek = cache_vysledku[normalizovany_nazev]
+        else:
+            from_cache = False
+            vysledek = najdi_linkedin_profil(str(firma))
+            cache_vysledku[normalizovany_nazev] = vysledek
         text_vysledek = vysledek if vysledek else "Nenalezeno"
 
         sheet_vystup.append([firma, text_vysledek])
@@ -214,7 +243,8 @@ def zpracuj_excel(nazev_souboru: str, denni_limit: int = 300, save_every: int = 
         if zpracovano >= denni_limit:
             break
 
-        time.sleep(6)
+        if not from_cache:
+            time.sleep(sleep_seconds)
 
     wb.save(nazev_souboru)
     print(f"Hotovo. Zpracováno: {zpracovano}")
@@ -224,10 +254,16 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Vyhledá LinkedIn názvy firem ze vstupního Excelu.")
     parser.add_argument("input", nargs="?", default=DEFAULT_INPUT_PATH, help="Cesta k XLSX souboru")
     parser.add_argument("--denni-limit", type=int, default=300, help="Kolik firem max zpracovat za běh")
-    parser.add_argument("--save-every", type=int, default=10, help="Ukládat po N záznamech")
+    parser.add_argument("--save-every", type=int, default=25, help="Ukládat po N záznamech")
+    parser.add_argument("--sleep-seconds", type=float, default=6.0, help="Čekání mezi dotazy v sekundách")
     return parser.parse_args()
 
 
 if __name__ == "__main__":
     args = parse_args()
-    zpracuj_excel(args.input, denni_limit=args.denni_limit, save_every=args.save_every)
+    zpracuj_excel(
+        args.input,
+        denni_limit=args.denni_limit,
+        save_every=args.save_every,
+        sleep_seconds=args.sleep_seconds,
+    )
